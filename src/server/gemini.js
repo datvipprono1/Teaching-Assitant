@@ -1,8 +1,24 @@
 const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
+const batchChunkSize = Math.max(1, Math.min(20, Number(process.env.GEMINI_BATCH_CHUNK_SIZE || 8)));
+const batchConcurrency = Math.max(1, Math.min(4, Number(process.env.GEMINI_BATCH_CONCURRENCY || 3)));
+
+let cachedGenAIModule = null;
+let cachedClient = null;
+let cachedClientKey = '';
 
 function configured() {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
+
+async function getClient() {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  if (cachedClient && cachedClientKey === apiKey) return cachedClient;
+  if (!cachedGenAIModule) cachedGenAIModule = await import('@google/genai');
+  const { GoogleGenAI } = cachedGenAIModule;
+  cachedClient = new GoogleGenAI({ apiKey });
+  cachedClientKey = apiKey;
+  return cachedClient;
 }
 
 function hasVietnameseDiacritics(value) {
@@ -23,7 +39,7 @@ function createDiacriticsError() {
 
 async function ensureVietnameseDiacritics(client, output, schema, maxOutputTokens, isValid) {
   if (isValid(output)) return { output, usedModel: null };
-  const input = `Hãy biên tập lại JSON sau thành tiếng Việt chuẩn có đầy đủ dấu Unicode. Tuyệt đối không phiên âm tiếng Việt bằng chữ Latin không dấu. Ví dụ, viết “Chào quý phụ huynh” thay vì “Chao quy phu huynh”. Giữ nguyên cấu trúc, mã tham chiếu và ý nghĩa; không thêm dữ kiện hoặc suy luận mới. Chỉ sửa chính tả/dấu tiếng Việt rồi trả JSON đúng schema.\n\nJSON cần sửa:\n${JSON.stringify(output, null, 2)}`;
+  const input = `Hãy biên tập lại JSON sau thành tiếng Việt chuẩn có đầy đủ dấu Unicode. Tuyệt đối không phiên âm tiếng Việt bằng chữ Latin không dấu. Ví dụ, viết “Chào quý phụ huynh” thay vì “Chao quy phu huynh”. Giữ nguyên cấu trúc, mã tham chiếu và ý nghĩa; không thêm dữ kiện hoặc suy luận mới. Chỉ sửa chính tả/dấu tiếng Việt rồi trả JSON đúng schema.\n\nJSON cần sửa:\n${JSON.stringify(output)}`;
   const corrected = await createInteractionWithFallback(client, input, schema, maxOutputTokens);
   if (corrected.response.status === 'incomplete') throw createDiacriticsError();
   let parsed;
@@ -33,6 +49,75 @@ async function ensureVietnameseDiacritics(client, output, schema, maxOutputToken
   return { output: parsed, usedModel: corrected.usedModel };
 }
 
+function commentHasVietnameseDiacritics(comment) {
+  return Boolean(comment && ['strengths', 'improvements', 'advice'].every(key => outputHasVietnameseDiacritics(comment[key])));
+}
+
+async function ensureBatchVietnameseDiacritics(client, comments, classMessageText) {
+  const badComments = comments.filter(comment => !commentHasVietnameseDiacritics(comment));
+  const badClassMessage = typeof classMessageText === 'string' && !outputHasVietnameseDiacritics(classMessageText);
+  if (!badComments.length && !badClassMessage) {
+    return { comments, classMessageText, usedModel: null };
+  }
+  const repairPayload = {};
+  const properties = {};
+  const required = [];
+  if (badClassMessage) {
+    repairPayload.class_message = classMessageText;
+    properties.class_message = { type: 'string' };
+    required.push('class_message');
+  }
+  if (badComments.length) {
+    repairPayload.comments = badComments;
+    properties.comments = {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          student_ref: { type: 'string' },
+          strengths: { type: 'string' },
+          improvements: { type: 'string' },
+          advice: { type: 'string' },
+        },
+        required: ['student_ref', 'strengths', 'improvements', 'advice'],
+      },
+    };
+    required.push('comments');
+  }
+  const repairSchema = { type: 'object', properties, required };
+  const maxTokens = Math.min(6000, Math.max(500, badComments.length * 360 + (badClassMessage ? 300 : 0)));
+  const corrected = await ensureVietnameseDiacritics(client, repairPayload, repairSchema, maxTokens, value => {
+    if (!value) return false;
+    if (badClassMessage && !outputHasVietnameseDiacritics(value.class_message)) return false;
+    if (badComments.length) {
+      if (!Array.isArray(value.comments) || value.comments.length !== badComments.length) return false;
+      if (!value.comments.every(commentHasVietnameseDiacritics)) return false;
+    }
+    return true;
+  });
+  let mergedComments = comments;
+  if (badComments.length) {
+    const repairedByRef = new Map(corrected.output.comments.map(item => [item.student_ref, item]));
+    if (badComments.some(item => !repairedByRef.has(item.student_ref))) throw createDiacriticsError();
+    mergedComments = comments.map(item => repairedByRef.get(item.student_ref) || item);
+  }
+  const nextClassMessage = badClassMessage ? corrected.output.class_message : classMessageText;
+  return { comments: mergedComments, classMessageText: nextClassMessage, usedModel: corrected.usedModel };
+}
+
+async function runWithConcurrency(tasks, limit) {
+  const results = new Array(tasks.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    while (nextIndex < tasks.length) {
+      const current = nextIndex++;
+      results[current] = await tasks[current]();
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function createFeedbackDraft(context) {
   if (!configured()) {
     const error = new Error('Gemini API key chưa được cấu hình cho backend.');
@@ -40,8 +125,7 @@ async function createFeedbackDraft(context) {
     throw error;
   }
 
-  const { GoogleGenAI } = await import('@google/genai');
-  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const client = await getClient();
   const input = `Bạn là trợ lý soạn nhận xét giáo dục bằng tiếng Việt, ngắn gọn và tôn trọng phụ huynh.
 
 Quy tắc bắt buộc:
@@ -65,7 +149,7 @@ Quy tắc bắt buộc:
 - Trả về đúng JSON theo lược đồ: strengths, improvements, advice. Mỗi trường là một đoạn văn tiếng Việt.
 
 CĂN CỨ (dữ liệu đã được giảng viên xem trước):
-${JSON.stringify(context, null, 2)}`;
+${JSON.stringify(context)}`;
 
   const schema = {
     type: 'object',
@@ -121,7 +205,10 @@ async function createInteractionWithFallback(client, input, schema, maxOutputTok
       lastError = error;
       const status = Number(error?.status || error?.statusCode || error?.response?.status || error?.error?.code || 0);
       const providerCode = String(error?.error?.status || error?.code || '').toUpperCase();
+      const isTimeoutOrTransient = ['AbortError', 'APIConnectionTimeoutError'].includes(error?.name) ||
+        ['ETIMEDOUT', 'TIMEOUT', 'ECONNRESET'].includes(providerCode);
       const canRetryWithFallback = status === 404 || status === 429 || (status >= 500 && status <= 599) ||
+        isTimeoutOrTransient ||
         ['NOT_FOUND', 'RESOURCE_EXHAUSTED', 'UNAVAILABLE', 'INTERNAL', 'DEADLINE_EXCEEDED'].includes(providerCode);
       if (!canRetryWithFallback || candidate === models.at(-1)) throw error;
     }
@@ -129,20 +216,29 @@ async function createInteractionWithFallback(client, input, schema, maxOutputTok
   throw lastError || new Error('Không gọi được Gemini.');
 }
 
-async function createFeedbackDraftBatch(items, classContext) {
-  if (!configured()) {
-    const error = new Error('Gemini API key chưa được cấu hình cho backend.');
-    error.code = 'gemini_not_configured';
-    throw error;
-  }
-  if (!Array.isArray(items) || items.length > 20 || !classContext?.lesson) throw new Error('Batch cần tối đa 20 học viên và nội dung buổi học cho nhận xét chung.');
-  const { GoogleGenAI } = await import('@google/genai');
-  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const input = `Bạn là trợ lý soạn nhận xét giáo dục bằng tiếng Việt. Tạo nhận xét RIÊNG cho từng mã học viên bên dưới và một thông báo CHUNG dành cho phụ huynh của cả lớp.
+function buildBatchPrompt(chunkItems, classContext, includeClassMessage) {
+  const compactItems = chunkItems.map(item => {
+    if (!item?.context || typeof item.context !== 'object') return item;
+    const { lesson: _omitSharedLesson, ...studentContext } = item.context;
+    return { student_ref: item.student_ref, context: studentContext };
+  });
+  const taskHeader = includeClassMessage
+    ? 'Bạn là trợ lý soạn nhận xét giáo dục bằng tiếng Việt. Tạo nhận xét RIÊNG cho từng mã học viên bên dưới và một thông báo CHUNG dành cho phụ huynh của cả lớp.'
+    : 'Bạn là trợ lý soạn nhận xét giáo dục bằng tiếng Việt. Tạo nhận xét RIÊNG cho từng mã học viên bên dưới.';
+  const classMsgRules = includeClassMessage
+    ? `\n- class_message là phần nội dung ở giữa của tin nhắn nhóm Zalo; ứng dụng sẽ tự thêm lời chào, số buổi/mã lớp và lời cảm ơn. Chỉ viết 1–3 câu nội dung, không thêm lời chào, câu mở đầu về buổi/lớp, hay lời cảm ơn. Vì phần này nối ngay sau dấu phẩy, hãy bắt đầu bằng chữ thường (trừ danh từ riêng).
+- Viết tự nhiên, thân thiện, phù hợp phụ huynh. Dùng chủ đề/hoạt động từ class_context.lesson; có thể tham khảo dữ liệu học viên để chọn nét chung về nội dung học tập nếu nhiều căn cứ cùng xác nhận. Chỉ diễn đạt khái quát cho buổi/lớp; tuyệt đối không nêu tên, mã học viên, điểm, đặc điểm cá nhân, nhận xét riêng hoặc phê bình bất kỳ em nào. Không dùng một ghi nhận riêng lẻ để kết luận cho cả lớp; không khẳng định cả lớp tập trung, hoàn thành hay đạt kết quả nếu không có căn cứ chung đã xác minh. Không dùng các cách chào như “Chào các gia đình”, không khen/chê chung chung, không giao bài hoặc tự đặt yêu cầu.
+- Nếu thiếu nội dung giáo trình, chỉ viết: “Nội dung buổi học sẽ được cập nhật sau.” Không tự bịa chủ đề hay hoạt động.`
+    : '';
+  const schemaClosing = includeClassMessage
+    ? 'Trả JSON đúng schema. Phải có đúng một phần tử cho mỗi student_ref, giữ nguyên mã và không thêm mã khác; kể cả khi không có học viên đủ căn cứ, vẫn trả class_message.'
+    : 'Trả JSON đúng schema. Phải có đúng một phần tử cho mỗi student_ref, giữ nguyên mã và không thêm mã khác.';
+
+  return `${taskHeader}
 
 Quy tắc:
-- Tất cả các trường văn bản phải viết tiếng Việt chuẩn có dấu Unicode đầy đủ. Không phiên âm tiếng Việt bằng chữ Latin không dấu, kể cả trong class_message.
-- Chỉ dùng căn cứ nằm trong đúng mục của từng học viên. Tên và danh tính đã được loại bỏ.
+- Tất cả các trường văn bản phải viết tiếng Việt chuẩn có dấu Unicode đầy đủ. Không phiên âm tiếng Việt bằng chữ Latin không dấu${includeClassMessage ? ', kể cả trong class_message' : ''}.
+- Chỉ dùng căn cứ nằm trong đúng mục của từng học viên. Tên và danh tính đã được loại bỏ. Giáo trình buổi hiện tại dùng chung nằm trong class_context.lesson.
 - Giáo trình là nội dung của buổi hiện tại. Khi phù hợp tự nhiên, gắn nhận xét với lesson.topics cụ thể và căn cứ riêng của học viên; không ép chủ đề vào mọi mục. Mục advice cần đưa ra một cách luyện tập có thể thực hiện, có thể gắn với hoạt động của buổi nếu có liên quan.
 - Nếu lesson.topics trống thì không tự tạo chủ đề; khi đó chỉ dùng quan sát/điểm/đặc điểm của học viên và nói rõ lời khuyên thực hành chung, không bịa nội dung bài.
 - Không suy diễn rằng học viên đã làm/đạt hoạt động trong giáo trình nếu quan sát/điểm không xác nhận. Khi thiếu bằng chứng, dùng cách diễn đạt hướng dẫn như “Khi thực hành ..., con hãy thử ...”. Không biến workshop của buổi hiện tại thành hoạt động “các buổi tới”; không nhắc nội dung buổi sau.
@@ -158,67 +254,102 @@ Quy tắc:
 - Tránh các cụm “Con rất...”, “Tuy nhiên...”, “vẫn còn tình trạng...”, “Điểm cần lưu ý là...”, “cần tiếp tục rèn...”. Đừng ghép các nhãn được tick thành câu khen/chê chung chung; khi chỉ có nhãn đặc điểm, nói đúng điều đang được ghi nhận, không bịa ví dụ hành vi.
 - Mỗi mục là một lời nhắn ngắn, trọn ý và chân thật. Khi căn cứ ít, giữ câu ngắn; tránh thêm lời khuyên chung chung để lấp chỗ trống.
 - Nếu các đặc điểm hiện tại được tick mâu thuẫn nhau (ví dụ tập trung và mất tập trung), không khẳng định đồng thời cả hai; ưu tiên quan sát/điểm buổi này hoặc lược bỏ kết luận chưa rõ.
-- Mỗi mục strengths, improvements, advice tối đa hai câu ngắn; tổng hợp dữ liệu cá nhân, không liệt kê lại nguyên danh sách đặc điểm. Không được để nhận xét của các học viên giống nhau chỉ vì cùng được chọn một đặc điểm; dùng đúng quan sát/điểm riêng và chọn khía cạnh bài học phù hợp với em đó.
-- class_message là phần nội dung ở giữa của tin nhắn nhóm Zalo; ứng dụng sẽ tự thêm lời chào, số buổi/mã lớp và lời cảm ơn. Chỉ viết 1–3 câu nội dung, không thêm lời chào, câu mở đầu về buổi/lớp, hay lời cảm ơn. Vì phần này nối ngay sau dấu phẩy, hãy bắt đầu bằng chữ thường (trừ danh từ riêng).
-- Viết tự nhiên, thân thiện, phù hợp phụ huynh. Dùng chủ đề/hoạt động từ class_context.lesson; có thể tham khảo dữ liệu học viên để chọn nét chung về nội dung học tập nếu nhiều căn cứ cùng xác nhận. Chỉ diễn đạt khái quát cho buổi/lớp; tuyệt đối không nêu tên, mã học viên, điểm, đặc điểm cá nhân, nhận xét riêng hoặc phê bình bất kỳ em nào. Không dùng một ghi nhận riêng lẻ để kết luận cho cả lớp; không khẳng định cả lớp tập trung, hoàn thành hay đạt kết quả nếu không có căn cứ chung đã xác minh. Không dùng các cách chào như “Chào các gia đình”, không khen/chê chung chung, không giao bài hoặc tự đặt yêu cầu.
-- Nếu thiếu nội dung giáo trình, chỉ viết: “Nội dung buổi học sẽ được cập nhật sau.” Không tự bịa chủ đề hay hoạt động.
-- Trả JSON đúng schema. Phải có đúng một phần tử cho mỗi student_ref, giữ nguyên mã và không thêm mã khác; kể cả khi không có học viên đủ căn cứ, vẫn trả class_message.
+- Mỗi mục strengths, improvements, advice tối đa hai câu ngắn; tổng hợp dữ liệu cá nhân, không liệt kê lại nguyên danh sách đặc điểm. Không được để nhận xét của các học viên giống nhau chỉ vì cùng được chọn một đặc điểm; dùng đúng quan sát/điểm riêng và chọn khía cạnh bài học phù hợp với em đó.${classMsgRules}
+- ${schemaClosing}
+
+Ngữ cảnh lớp và giáo trình dùng chung (class_context):
+${JSON.stringify(classContext)}
 
 Dữ liệu học viên:
-${JSON.stringify(items, null, 2)}
+${JSON.stringify(compactItems)}`;
+}
 
-Ngữ cảnh lớp cho class_message (được phép đối chiếu dữ liệu học viên phía trên để tìm nét chung, nhưng không được tiết lộ hoặc ám chỉ dữ liệu cá nhân):
-${JSON.stringify(classContext, null, 2)}`;
-  const schema = {
+async function createFeedbackDraftBatch(items, classContext) {
+  if (!configured()) {
+    const error = new Error('Gemini API key chưa được cấu hình cho backend.');
+    error.code = 'gemini_not_configured';
+    throw error;
+  }
+  if (!Array.isArray(items) || items.length > 20 || !classContext?.lesson) throw new Error('Batch cần tối đa 20 học viên và nội dung buổi học cho nhận xét chung.');
+  const client = await getClient();
+
+  const commentItemSchema = {
     type: 'object',
     properties: {
-      class_message: { type: 'string' },
-      comments: {
-        type: 'array',
-        items: {
+      student_ref: { type: 'string' },
+      strengths: { type: 'string' },
+      improvements: { type: 'string' },
+      advice: { type: 'string' },
+    },
+    required: ['student_ref', 'strengths', 'improvements', 'advice'],
+  };
+
+  const chunks = [];
+  if (items.length === 0) {
+    chunks.push([]);
+  } else {
+    for (let i = 0; i < items.length; i += batchChunkSize) {
+      chunks.push(items.slice(i, i + batchChunkSize));
+    }
+  }
+
+  const chunkTasks = chunks.map((chunkItems, chunkIndex) => async () => {
+    const includeClassMessage = chunkIndex === 0;
+    const schema = includeClassMessage
+      ? {
           type: 'object',
           properties: {
-            student_ref: { type: 'string' },
-            strengths: { type: 'string' },
-            improvements: { type: 'string' },
-            advice: { type: 'string' },
+            class_message: { type: 'string' },
+            comments: { type: 'array', items: commentItemSchema },
           },
-          required: ['student_ref', 'strengths', 'improvements', 'advice'],
-        },
-      },
-    },
-    required: ['class_message', 'comments'],
-  };
-  let { response, usedModel } = await createInteractionWithFallback(client, input, schema, 6000);
-  if (response.status === 'incomplete') {
-    const error = new Error('Gemini dừng trước khi hoàn thành batch. Hãy giảm số học viên trong một lượt hoặc thử lại.');
-    error.code = 'ai_response_incomplete';
-    throw error;
-  }
-  let parsed;
-  try { parsed = JSON.parse(response.output_text || 'null'); }
-  catch {
-    const error = new Error('Gemini trả về batch chưa hoàn chỉnh hoặc sai định dạng.');
-    error.code = 'invalid_ai_response';
-    throw error;
-  }
-  if (!Array.isArray(parsed?.comments)) {
-    const error = new Error('Gemini không trả về danh sách nhận xét hợp lệ.');
-    error.code = 'invalid_ai_response';
-    throw error;
-  }
-  if (typeof parsed.class_message !== 'string' || !parsed.class_message.trim()) {
-    const error = new Error('Gemini chưa trả nội dung nhận xét chung hợp lệ.');
-    error.code = 'invalid_ai_response';
-    throw error;
-  }
-  const corrected = await ensureVietnameseDiacritics(client, parsed, schema, 6000, value =>
-    value && outputHasVietnameseDiacritics(value.class_message) && Array.isArray(value.comments) &&
-    value.comments.every(comment => ['strengths', 'improvements', 'advice'].every(key => outputHasVietnameseDiacritics(comment?.[key]))));
-  parsed = corrected.output;
+          required: ['class_message', 'comments'],
+        }
+      : {
+          type: 'object',
+          properties: {
+            comments: { type: 'array', items: commentItemSchema },
+          },
+          required: ['comments'],
+        };
+    const input = buildBatchPrompt(chunkItems, classContext, includeClassMessage);
+    const maxOutputTokens = Math.min(6000, Math.max(800, chunkItems.length * 360 + (includeClassMessage ? 400 : 0)));
+    const { response, usedModel } = await createInteractionWithFallback(client, input, schema, maxOutputTokens);
+    if (response.status === 'incomplete') {
+      const error = new Error('Gemini dừng trước khi hoàn thành batch. Hãy giảm số học viên trong một lượt hoặc thử lại.');
+      error.code = 'ai_response_incomplete';
+      throw error;
+    }
+    let parsed;
+    try { parsed = JSON.parse(response.output_text || 'null'); }
+    catch {
+      const error = new Error('Gemini trả về batch chưa hoàn chỉnh hoặc sai định dạng.');
+      error.code = 'invalid_ai_response';
+      throw error;
+    }
+    if (!Array.isArray(parsed?.comments)) {
+      const error = new Error('Gemini không trả về danh sách nhận xét hợp lệ.');
+      error.code = 'invalid_ai_response';
+      throw error;
+    }
+    if (includeClassMessage && (typeof parsed.class_message !== 'string' || !parsed.class_message.trim())) {
+      const error = new Error('Gemini chưa trả nội dung nhận xét chung hợp lệ.');
+      error.code = 'invalid_ai_response';
+      throw error;
+    }
+    return { parsed, usedModel };
+  });
+
+  const chunkResults = await runWithConcurrency(chunkTasks, batchConcurrency);
+  let allComments = chunkResults.flatMap(entry => entry.parsed.comments);
+  let classMessageBody = chunkResults[0].parsed.class_message;
+  let usedModel = chunkResults[0].usedModel;
+
+  const corrected = await ensureBatchVietnameseDiacritics(client, allComments, classMessageBody);
+  allComments = corrected.comments;
+  classMessageBody = corrected.classMessageText;
   if (corrected.usedModel) usedModel = corrected.usedModel;
-  const classMessage = `Kính chào Quý Phụ Huynh\n\nTrong buổi học thứ ${classContext.sessionNumber} của lớp ${classContext.classCode}, ${parsed.class_message.trim()}\n\nCảm ơn Quý Phụ Huynh đã lắng nghe.`;
-  return { comments: parsed.comments, classMessage, model: usedModel };
+  const classMessage = `Kính chào Quý Phụ Huynh\n\nTrong buổi học thứ ${classContext.sessionNumber} của lớp ${classContext.classCode}, ${classMessageBody.trim()}\n\nCảm ơn Quý Phụ Huynh đã lắng nghe.`;
+  return { comments: allComments, classMessage, model: usedModel };
 }
 
 async function createClassMessageDraft(classContext, cohortEvidence = [], reviewedFeedback = []) {
@@ -230,8 +361,7 @@ async function createClassMessageDraft(classContext, cohortEvidence = [], review
   if (!classContext?.lesson || !Number.isInteger(classContext.sessionNumber) || !classContext.classCode) {
     throw new Error('Thiếu thông tin lớp hoặc buổi học để tạo thông báo chung.');
   }
-  const { GoogleGenAI } = await import('@google/genai');
-  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const client = await getClient();
   const input = `Bạn viết nội dung cho một thông báo gửi nhóm Zalo phụ huynh bằng tiếng Việt tự nhiên.
 
 Chỉ tạo PHẦN NỘI DUNG Ở GIỮA, ứng dụng sẽ tự thêm lời chào, số buổi/mã lớp và lời cảm ơn. Trả đúng JSON {"body":"..."}.
@@ -242,13 +372,13 @@ Chỉ tạo PHẦN NỘI DUNG Ở GIỮA, ứng dụng sẽ tự thêm lời ch�
 - Nếu không có chủ đề/nội dung buổi học, chỉ viết: “Nội dung buổi học sẽ được cập nhật sau.”
 
 Thông tin buổi/lớp:
-${JSON.stringify(classContext, null, 2)}
+${JSON.stringify(classContext)}
 
 Các nét chung đã tổng hợp (mỗi số lượng chỉ tính học viên đã chọn đặc điểm cho buổi hiện tại):
-${JSON.stringify(cohortEvidence, null, 2)}
+${JSON.stringify(cohortEvidence)}
 
 Điểm mạnh trích từ nhận xét đã duyệt của từng học viên (mỗi mục thuộc một học viên khác nhau; đã bỏ tên, chỉ tổng hợp chủ đề lặp lại):
-${JSON.stringify(reviewedFeedback, null, 2)}`;
+${JSON.stringify(reviewedFeedback)}`;
   const schema = {
     type: 'object',
     properties: { body: { type: 'string' } },
